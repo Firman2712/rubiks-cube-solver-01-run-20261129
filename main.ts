@@ -13,7 +13,7 @@ import { buildTables } from './tables.js';
 import { solve } from './search.js';
 
 // Node budget per cube for the IDA* search. Tune here if needed.
-const NODE_BUDGET_PER_CUBE = 40000000;
+const NODE_BUDGET_PER_CUBE = 50000000; // round 2: TT fase-1 dimatikan -> throughput ~2x, budget naik 40M -> 50M
 
 const IDS = [
   'i001', 'i002', 'i003', 'i004', 'i005',

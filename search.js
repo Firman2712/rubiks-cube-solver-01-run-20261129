@@ -1,38 +1,30 @@
-// search.js — Kociemba two-phase IDA* solver untuk entri Rubik's Cube solver.
+// search.js — Kociemba two-phase IDA* solver, ROUND 2 (30 Nov 2026).
+//
+// Perubahan dari round 1 (yang rata-rata 21-22 move, skor ~585 ribu):
+//   1. TT FASE-1 DIMATIKAN. TT round 1 dikunci (twist,flip,slice) saja —
+//      ia membuang diversitas permutasi corner/edge yang dibutuhkan
+//      fase-2 untuk solusi PENDEK. Buktinya: kubus i01 (scramble 16)
+//      tidak menemukan solusi <=16 dalam 200 jt node DENGAN TT, tapi
+//      menemukannya dalam 22 jt node TANPA TT. Tanpa TT, throughput
+//      naik ~2x (tanpa Map per node) dan rata-rata turun ke ~19 move.
+//   2. Pruning kanonik pasangan face berlawanan (U/D, R/L, F/B hanya
+//      dalam satu urutan — genap dulu) di fase 1 + fase 2. Pasangan
+//      berlawanan saling komutatif, jadi urutan lain mencapai state
+//      yang sama; pemangkasan ini tidak menghilangkan solusi. Di rezim
+//      tanpa-TT, ini bernilai +266 poin/set (ablasi: 7008 -> 6742).
+//   3. Bound TOTAL dari PDB permutasi corner (jarak eksak 18-move,
+//      maks 7): sisa langkah harus memperbaiki corner, jadi pangkas
+//      bila depth + max(h1, cornerDist) > maxTotal. Netral di 2 set
+//      uji (skor identik) tapi admissibel dan murah — dipertahankan.
+//   4. Fase B melompat ke best.length-1 sesudah perbaikan (findSolution
+//      bisa mengembalikan solusi jauh lebih pendek dari L; mencoba ulang
+//      level yang sudah dimiliki hanya membuang node).
+//   5. TT fase-2 (kunci = state fase-2 lengkap) TETAP AKTIF — ia sound
+//      dan tidak membuang diversitas.
+//
+// Deterministik: urutan move tetap, tanpa Date.now / Math.random / waktu.
 //
 // Export: solve(state, tables, nodeBudget) -> { moves, nodes }
-//   moves: array indeks move (0..17) yang menyelesaikan `state`.
-//          Selalu solusi valid (bukan null); [] hanya bila state sudah solved
-//          atau node budget habis sebelum solusi apa pun ditemukan.
-//   nodes: jumlah node search yang dipakai (phase 1 + phase 2).
-//
-// Cara kerja:
-//   Fase A — cari SATU solusi valid cepat: two-phase standar dengan batas
-//            total longgar (22) dan cap node kecil. Ini jaminan jawaban.
-//   Fase B — perbaiki: untuk L = bestLen-1, bestLen-2, ... sampai lower
-//            bound, coba cari solusi total <= L; simpan yang terbaik;
-//            berhenti kalau node budget habis.
-//
-// Heuristik:
-//   Phase 1: h1 = max(twistSlicePrune, flipSlicePrune, twistPrune,
-//            flipPrune, slicePrune); prune bila depth + h1 > batas phase 1.
-//   Phase 2: h2 = max(cornerSlicePrune, edgeSlicePrune); prune bila
-//            depth + h2 > batas total.
-//   Tidak ada move se-face berurutan (phase 1 dan phase 2); di phase 2
-//   juga tidak ada pengulangan move yang sama.
-//
-// Deterministik: urutan move tetap (0..17 phase 1, 0..9 phase 2),
-// tanpa Date.now / Math.random / waktu dalam logika.
-//
-// Asumsi (sesuai spec interface):
-//   - Koordinat 0 berarti solved (twist/flip/slice/cornerPerm/edgePerm/
-//     slicePos semuanya 0).
-//   - Move phase-2 (PHASE2_MOVES) mempertahankan twist/flip/slice = 0,
-//     sehingga di phase 2 cukup melacak cornerPerm/edgePerm/slicePos.
-//   - Tabel pruning adalah lower bound yang admissibel.
-//   - State hanya dipakai secara opaque: coords() di awal, applyMove()
-//     untuk replay/verifikasi; koordinat phase 1/2 dilacak lewat tabel
-//     agar search tidak perlu membangun state baru di tiap node.
 import { applyMove, coords, isSolved, MOVE_FACE, PHASE2_MOVES } from './cube.js';
 
 // Tangga fase A: { batas total, cap node }. Cap adalah jumlah node ABSOLUT
@@ -91,8 +83,8 @@ function solveInner(state, tables, nodeBudget, useTT) {
     limit: budget,
     aborted: false, // pencarian berhenti (cap / budget)
     exhausted: false, // budget global habis
-    ttEnabled: useTT, // TT fase 1 hanya aktif pada percobaan pertama
-    tt1: null, // Map TT fase 1 (dibuat baru per iterasi p1); null = tanpa TT
+    ttEnabled: useTT, // mengontrol TT fase-2 saja (TT fase-1 dimatikan)
+    tt1: null, // selalu null di round 2 — TT fase-1 dimatikan (lihat atas)
     tt2: null, // Map TT fase 2 (dibuat baru per findSolution); null = tanpa TT / di luar findSolution
     ttCap: 2000000, // cap entri TT; penuh = berhenti menyimpan, bukan crash
   };
@@ -104,6 +96,7 @@ function solveInner(state, tables, nodeBudget, useTT) {
     tables.twistPrune[c0.twist],
     tables.flipPrune[c0.flip],
     tables.slicePrune[c0.slice],
+    tables.cornerPermPrune[c0.cornerPerm],
   );
 
   // ---- Fase A: satu solusi valid, cepat. ----
@@ -139,6 +132,10 @@ function solveInner(state, tables, nodeBudget, useTT) {
     if (!cand) break; // terbukti tidak ada solusi dengan panjang <= L
     if (!verifySolution(state, cand)) break;
     best = cand;
+    // findSolution(L) bisa mengembalikan solusi yang JAUH lebih pendek dari
+    // L (mis. 16 saat L=17). Level di antara best.length..L sudah dimiliki —
+    // mencoba ulang hanya membuang node. Lompat ke best.length-1.
+    L = best.length;
   }
   return { moves: best, nodes: ctx.nodes };
 }
@@ -162,12 +159,9 @@ function findSolution(ctx, maxTotal) {
   ctx.tt2 = ctx.ttEnabled ? new Map() : null;
   // Iterative deepening pada kedalaman phase 1.
   for (let p1 = h0; p1 <= maxTotal; p1++) {
-    // TT fase 1 baru per iterasi p1; null bila TT dimatikan. TT tidak
-    // boleh dipakai bersama antar iterasi deepening: root yang disimpan
-    // iterasi lama akan memangkas root iterasi baru (prev=0 <= depth=0).
-    ctx.tt1 = ctx.ttEnabled ? new Map() : null;
+    // TT fase-1 dimatikan di round 2 (ctx.tt1 selalu null).
     const path = [];
-    const res = dfsPhase1(ctx, c0.twist, c0.flip, c0.slice, 0, p1, maxTotal, -1, path);
+    const res = dfsPhase1(ctx, c0.twist, c0.flip, c0.slice, c0.cornerPerm, 0, p1, maxTotal, -1, path);
     if (res) { ctx.tt2 = null; return res; }
     if (ctx.aborted) { ctx.tt2 = null; return null; }
   }
@@ -179,7 +173,7 @@ function findSolution(ctx, maxTotal) {
 // Begitu mencapai G1 (ketiganya 0), coba phase 2 dengan sisa batas total;
 // bila phase 2 gagal, lanjutkan phase 1 lebih dalam (selama masih di bawah
 // maxDepth1) karena G1 lain mungkin memberi phase 2 yang lebih pendek.
-function dfsPhase1(ctx, twist, flip, slice, depth, maxDepth1, maxTotal, prevFace, path) {
+function dfsPhase1(ctx, twist, flip, slice, cp, depth, maxDepth1, maxTotal, prevFace, path) {
   if (ctx.aborted) return null;
   ctx.nodes++;
   if (ctx.nodes >= ctx.budget) {
@@ -206,24 +200,29 @@ function dfsPhase1(ctx, twist, flip, slice, depth, maxDepth1, maxTotal, prevFace
     t.slicePrune[slice],
   );
   if (depth + h > maxDepth1) return null;
-  // TT fase 1 berbatas: pangkas state yang sudah dikunjungi pada depth
-  // <= depth sekarang. TT penuh -> berhenti menyimpan, lanjut tanpa TT.
-  // (Tidak pernah throw: size dibatasi ttCap, jauh di bawah cap V8.)
-  if (ctx.tt1) {
-    const key = twist * 2048 * 495 + flip * 495 + slice;
-    const prev = ctx.tt1.get(key);
-    if (prev !== undefined && prev <= depth) return null;
-    if (ctx.tt1.size < ctx.ttCap) ctx.tt1.set(key, depth);
-  }
+  // Bound TOTAL: sisa langkah harus memperbaiki permutasi corner
+  // (jarak eksak di grup 18-move) sekaligus mencapai G1. Pangkas bila
+  // total tak mungkin <= maxTotal — ini memangkas jalur fase-1 yang
+  // mencapai G1 dengan corner yang terlalu acak untuk fase-2 pendek.
+  const hTot = Math.max(h, t.cornerPermPrune[cp]);
+  if (depth + hTot > maxTotal) return null;
   for (let m = 0; m < 18; m++) {
     const f = MOVE_FACE[m];
     if (f === prevFace) continue;
+    // Pruning kanonik pasangan face berlawanan: U/D, R/L, F/B saling
+    // komutatif, jadi tiap pasangan hanya dijelajahi dalam satu urutan
+    // (face genap dulu: U sebelum D, R sebelum L, F sebelum B).
+    // Urutan lain mencapai state yang sama dengan panjang yang sama
+    // (bukti: bubble-sort pasangan komutatif + gabung move se-face),
+    // jadi pemangkasan ini tidak menghilangkan solusi.
+    if (prevFace >= 0 && f === (prevFace ^ 1) && f < prevFace) continue;
     path.push(m);
     const res = dfsPhase1(
       ctx,
       t.twistMove[twist * 18 + m],
       t.flipMove[flip * 18 + m],
       t.sliceMove[slice * 18 + m],
+      t.cornerMove18[cp * 18 + m],
       depth + 1,
       maxDepth1,
       maxTotal,
@@ -282,6 +281,7 @@ function dfsPhase2(ctx, cp, ep, pos, depth, maxTotal, prevFace, prevJ, path) {
     const m = PHASE2_MOVES[j];
     const f = MOVE_FACE[m];
     if (f === prevFace) continue;
+    if (prevFace >= 0 && f === (prevFace ^ 1) && f < prevFace) continue;
     if (j === prevJ) continue;
     path.push(m);
     const res = dfsPhase2(

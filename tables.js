@@ -141,6 +141,25 @@ function buildSliceMove2() {
   return table;
 }
 
+// ---- Corner-perm PDB (bound total, bukan hanya fase-1) -----------------------
+// cornerMove18[cp*18+m]: permutasi corner sesudah move m (18 move penuh).
+// cornerPermPrune[cp]: jarak eksak (BFS, 18 move) untuk mengembalikan
+// permutasi corner ke identitas — lower bound yang admissibel untuk
+// TOTAL sisa langkah dari node mana pun (sisa langkah harus memperbaiki
+// permutasi corner). Dibangun sekali; 40320 state, murah.
+function buildCornerMove18() {
+  const table = new Uint16Array(N_PERM * N_MOVES);
+  for (let p = 0; p < N_PERM; p++) {
+    const cp = decodeCornerPerm(p);
+    const st = makeState({ cp, co: [...ZERO_CO], ep: [...ID_EP], eo: [...ZERO_EO] });
+    const base = p * N_MOVES;
+    for (let m = 0; m < N_MOVES; m++) {
+      table[base + m] = encodeCornerPerm(applyMove(st, m).cp);
+    }
+  }
+  return table;
+}
+
 // ---- Pruning tables (BFS) ---------------------------------------------------
 // BFS dari koordinat solved (0). Urutan move tetap -> hasil deterministik.
 // next(s, m) mengembalikan koordinat tetangga; dist 255 = belum dikunjungi.
@@ -227,6 +246,9 @@ export function buildTables() {
   const twistSlicePrune = bfsPair(twistMove, N_TWIST, sliceMove);
   const flipSlicePrune = bfsPair(flipMove, N_FLIP, sliceMove);
 
+  const cornerMove18 = buildCornerMove18();
+  const cornerPermPrune = bfs(N_PERM, N_MOVES, (s, m) => cornerMove18[s * N_MOVES + m]);
+
   const cornerSlicePrune = bfs(N_PERM * N_SLICEPOS, N_MOVES2, (s, j) => {
     const cp = (s / N_SLICEPOS) | 0;
     const pos = s % N_SLICEPOS;
@@ -243,6 +265,7 @@ export function buildTables() {
   checkComplete('slicePrune', slicePrune);
   checkComplete('twistSlicePrune', twistSlicePrune);
   checkComplete('flipSlicePrune', flipSlicePrune);
+  checkComplete('cornerPermPrune', cornerPermPrune);
   checkComplete('cornerSlicePrune', cornerSlicePrune);
   checkComplete('edgeSlicePrune', edgeSlicePrune);
 
@@ -253,6 +276,8 @@ export function buildTables() {
     cornerMove,
     edgeMove,
     sliceMove2,
+    cornerMove18,
+    cornerPermPrune,
     twistPrune,
     flipPrune,
     slicePrune,
